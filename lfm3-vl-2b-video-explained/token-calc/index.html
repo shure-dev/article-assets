@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>動画 → トークン数の計算機</title>
+<style>
+  /* 色は GIF と同じ（tools/vlmanim/style.py） */
+  :root { --bg:#0B0E13; --fg:#ECECEC; --mut:#8A8F98; --dim:#2A303C; --card:#121720;
+          --blue:#58C4DD; --yel:#F5C451; --red:#FC6255; --ora:#F0A35E; --grn:#83C167; --pur:#B189C9; --teal:#5CD0B3; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:"Hiragino Sans","Helvetica Neue",sans-serif; }
+  .wrap { max-width:760px; margin:0 auto; padding:20px 18px 28px; }
+  .ctrl { display:grid; grid-template-columns: 7.5em 1fr 5.5em; gap:10px 12px; align-items:center; margin-bottom:18px; }
+  label { color:var(--mut); font-size:14px; }
+  input[type=range] { width:100%; accent-color:var(--yel); }
+  .val { font-family:Menlo,monospace; font-size:15px; text-align:right; }
+  .seg { display:flex; gap:6px; }
+  .seg button { flex:1; background:var(--card); color:var(--mut); border:1px solid var(--dim); border-radius:6px; padding:6px 0; font-size:14px; cursor:pointer; }
+  .seg button.on { color:var(--bg); background:var(--yel); border-color:var(--yel); font-weight:700; }
+  .model { background:var(--card); border:1px solid var(--dim); border-radius:10px; padding:14px 16px; margin-bottom:12px; }
+  .model h3 { margin:0 0 10px; font-size:15px; font-weight:700; }
+  .flow { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 10px; font-family:Menlo,monospace; font-size:14px; color:var(--mut); }
+  .flow b { color:var(--fg); font-size:18px; }
+  .flow .tot { color:var(--yel); font-size:24px; }
+  .bar { height:10px; border-radius:5px; margin-top:10px; background:var(--dim); overflow:hidden; }
+  .bar i { display:block; height:100%; background:var(--blue); transition:width .35s cubic-bezier(.35,0,.05,1); }
+  .sub { display:flex; flex-wrap:wrap; gap:4px 12px; justify-content:space-between; margin-top:8px; font-size:13px; color:var(--mut); font-family:Menlo,monospace; }
+  .sub b { color:var(--ora); font-weight:600; }
+  .note { color:var(--mut); font-size:12px; margin-top:14px; line-height:1.6; }
+  html, body { overflow-x:hidden; }
+  @media (max-width:480px) { .wrap { padding:14px 12px; } .ctrl { grid-template-columns: 5.6em minmax(0,1fr) 4.2em; gap:8px; } .flow .tot { font-size:20px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="ctrl">
+    <label for="sec">動画の長さ</label><input id="sec" type="range" min="5" max="600" step="5" value="55"><span class="val" id="secv"></span>
+    <label for="fps">1 秒に何枚</label><input id="fps" type="range" min="0.5" max="4" step="0.5" value="1"><span class="val" id="fpsv"></span>
+    <label>モード</label><div class="seg" id="mode"></div><span></span>
+  </div>
+  <div id="models"></div>
+  <div class="note" id="note"></div>
+</div>
+<script>
+// ===== ここを facts.md の数字で埋める（各値のコメントに facts.md の行 / 出典を書く） =====
+const MODELS = [
+  {
+    name: "MiniCPM-V 4.7-1B（例）",
+    maxFrames: 128,                       // 推論コードの max_num_frames（facts: 動画が通る道）
+    perFrame: { "16x": 66, "4x": 264 },   // 336×616 の 1 枚 → 16x: 1,056 / 16、4x: 1,056 / 4
+    frameWrap: 2,                         // 1 枚ごとに付く区切りの特殊トークン（前後 1 個ずつ）
+    fixed: 27,                            // チャットテンプレートの先頭 3 + 質問 24（tokenizer で実測）
+    // KV キャッシュ: Full Attention の層だけが増える（線形 Attention の層は固定サイズの状態）
+    kvBytesPerToken: 6 * 2 * 2 * 256 * 2, // 6 層 × K,V × KV ヘッド 2 × head_dim 256 × BF16 2 バイト
+    msPerInputToken: 10.85e3 / 3835,      // 推定: M4 Pro での実測（3,835 トークンで TTFT 10.85 秒）に比例させる
+  },
+  // { name: "比較モデル", maxFrames: …, perFrame: { "16x": …, "4x": … }, frameWrap: …, fixed: …,
+  //   kvBytesPerToken: …, msPerInputToken: null },   // 実測がなければ null（推定 TTFT を出さない）
+];
+const MODES = ["16x", "4x"];
+const NOTE = "トークン数は実装（processor）の数え方に合わせた計算。TTFT は 1 回の実測に比例させた推定。";
+// =====================================================================================
+
+let mode = MODES[0];
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => Math.round(n).toLocaleString("en-US");
+const bytes = (b) => b >= 1e9 ? (b / 1e9).toFixed(2) + " GB" : (b / 1e6).toFixed(0) + " MB";
+
+$("mode").innerHTML = MODES.map((m) => `<button data-m="${m}">${m}</button>`).join("");
+$("mode").onclick = (e) => { if (e.target.dataset.m) { mode = e.target.dataset.m; draw(); } };
+$("models").innerHTML = MODELS.map((m, i) => `
+  <div class="model"><h3>${m.name}</h3>
+    <div class="flow"><span><b id="f${i}"></b> 枚</span><span>×</span><span><b id="p${i}"></b> トークン</span><span>＋</span>
+      <span><b id="x${i}"></b></span><span>=</span><span class="tot" id="t${i}"></span></div>
+    <div class="bar"><i id="bar${i}"></i></div>
+    <div class="sub"><span>KV キャッシュ <b id="kv${i}"></b></span><span id="tt${i}"></span></div>
+  </div>`).join("");
+$("note").textContent = NOTE;
+
+function draw() {
+  const sec = +$("sec").value, fps = +$("fps").value;
+  $("secv").textContent = sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60 ? (sec % 60) + "秒" : ""}` : `${sec}秒`;
+  $("fpsv").textContent = `${fps} 枚`;
+  document.querySelectorAll("#mode button").forEach((b) => b.classList.toggle("on", b.dataset.m === mode));
+  const rows = MODELS.map((m) => {
+    const frames = Math.min(Math.floor(sec * fps) + 1, m.maxFrames);
+    const per = m.perFrame[mode] + m.frameWrap;
+    const total = frames * per + m.fixed;
+    return { frames, per, total, kv: total * m.kvBytesPerToken, tt: m.msPerInputToken ? total * m.msPerInputToken / 1e3 : null };
+  });
+  const max = Math.max(...rows.map((r) => r.total));
+  rows.forEach((r, i) => {
+    $("f" + i).textContent = fmt(r.frames) + (r.frames === MODELS[i].maxFrames ? "（上限）" : "");
+    $("p" + i).textContent = fmt(r.per);
+    $("x" + i).textContent = fmt(MODELS[i].fixed);
+    $("t" + i).textContent = fmt(r.total);
+    $("bar" + i).style.width = (100 * r.total / max).toFixed(1) + "%";
+    $("kv" + i).textContent = bytes(r.kv);
+    $("tt" + i).textContent = r.tt == null ? "" : `最初の 1 トークンまで 約 ${r.tt.toFixed(1)} 秒（推定）`;
+  });
+}
+["sec", "fps"].forEach((id) => $(id).addEventListener("input", draw));
+draw();
+</script>
+</body>
+</html>
